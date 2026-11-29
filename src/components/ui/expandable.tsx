@@ -15,6 +15,7 @@ interface ExpandableProps {
   expandedSize: { width: number; height: number };
   className?: string;
   onClick?: () => void;
+  onWheel?: (event: React.WheelEvent<HTMLDivElement>) => void;
   borderRadius?: { collapsed: string; expanded: string };
 }
 
@@ -27,6 +28,8 @@ export const Expandable = React.forwardRef<HTMLDivElement, ExpandableProps>(
       expandedSize,
       className = '',
       onClick,
+      onWheel,
+      borderRadius,
     },
     ref
   ) => {
@@ -36,22 +39,26 @@ export const Expandable = React.forwardRef<HTMLDivElement, ExpandableProps>(
     const smoothWidth = useSpring(animatedWidth, springConfig);
     const smoothHeight = useSpring(animatedHeight, springConfig);
     const smoothPadding = useSpring(0, springConfig);
+    const animatedRadius = useMotionValue(24);
+    const smoothRadius = useSpring(animatedRadius, springConfig);
 
     useEffect(() => {
       if (isExpanded) {
         animatedWidth.set(expandedSize.width);
         animatedHeight.set(expandedSize.height);
         smoothPadding.set(16);
+        animatedRadius.set(parseInt(borderRadius?.expanded || '24', 10) || 24);
       } else {
         // Delay shrinking to allow content to fade out
         const timer = setTimeout(() => {
           animatedWidth.set(collapsedSize.width);
           animatedHeight.set(collapsedSize.height);
           smoothPadding.set(0);
+          animatedRadius.set(parseInt(borderRadius?.collapsed || '24', 10) || 24);
         }, 150); // delay start of shrink
         return () => clearTimeout(timer);
       }
-    }, [isExpanded, collapsedSize, expandedSize, animatedWidth, animatedHeight, smoothPadding]);
+    }, [isExpanded, collapsedSize, expandedSize, animatedWidth, animatedHeight, smoothPadding, animatedRadius, borderRadius?.collapsed, borderRadius?.expanded]);
 
     // Sync with Electron window
     useEffect(() => {
@@ -72,10 +79,13 @@ export const Expandable = React.forwardRef<HTMLDivElement, ExpandableProps>(
         style={{
           width: smoothWidth,
           height: smoothHeight,
-          borderRadius: 24,
+          borderRadius: smoothRadius,
           padding: smoothPadding,
+          position: 'relative',
+          overflow: 'hidden',
         }}
         onClick={onClick}
+        onWheel={onWheel}
       >
         <div ref={measureRef} className="w-full h-full">
           {children}
