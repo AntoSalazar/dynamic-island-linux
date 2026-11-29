@@ -1,6 +1,8 @@
 const { app, BrowserWindow, screen, ipcMain } = require('electron');
 const path = require('path');
+const fs = require('fs');
 const dbus = require('dbus-next');
+const { registerReminderIpc } = require('./main/reminders/ipc.cjs');
 
 // Utility: Format time from microseconds
 function formatTime(microseconds) {
@@ -12,10 +14,14 @@ function formatTime(microseconds) {
 
 let mainWindow;
 let sessionBus;
-let currentPlayer = null; // Store current player interface for controls
+let notificationMonitorBus = null;
+let currentPlayer = null;
+let currentPropsInterface = null;
+let lastVolume = 0.5;
+let reminderSystem = null;
 
 // Dynamic Island dimensions
-const ISLAND_WIDTH = 170;
+const ISLAND_WIDTH = 190;
 const ISLAND_HEIGHT = 44;
 const ISLAND_EXPANDED_WIDTH = 380;
 const ISLAND_EXPANDED_HEIGHT = 200;
@@ -38,12 +44,13 @@ function createWindow() {
     alwaysOnTop: true,
     skipTaskbar: true,
     resizable: false,
-    focusable: false,
+    focusable: true,
     hasShadow: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: false,
       contextIsolation: true,
+      autoplayPolicy: 'no-user-gesture-required',
     },
   });
 
@@ -54,8 +61,25 @@ function createWindow() {
     mainWindow.loadURL('http://localhost:5173');
     mainWindow.webContents.openDevTools({ mode: 'detach' });
   } else {
-    mainWindow.loadFile('dist/index.html');
+    mainWindow.loadFile(path.join(__dirname, 'dist', 'index.html'));
   }
+
+  if (reminderSystem) reminderSystem.attachWindow(mainWindow);
+
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    const allowed = isDev
+      ? targetUrl.startsWith('http://localhost:5173')
+      : targetUrl.startsWith('file://');
+    if (!allowed) event.preventDefault();
+  });
+  mainWindow.webContents.on('console-message', (_e, level, message) => {
+    console.log(`[renderer:${level}] ${message}`);
+  });
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
 
   mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   mainWindow.setAlwaysOnTop(true, 'screen-saver');
@@ -65,20 +89,22 @@ function createWindow() {
 }
 
 // Handle window expansion/contraction
-ipcMain.on('expand-island', (event, { width, height }) => {
-  if (!mainWindow) return;
+ipcMain.on('expand-island', (event, bounds) => {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (!bounds || !Number.isInteger(bounds.width) || !Number.isInteger(bounds.height)) return;
 
+  const width = Math.min(Math.max(bounds.width, 120), 1000);
+  const height = Math.min(Math.max(bounds.height, 40), 900);
   const primaryDisplay = screen.getPrimaryDisplay();
   const displayWidth = primaryDisplay.workAreaSize.width;
   const x = Math.floor((displayWidth - width) / 2);
 
-  // Smooth animation by setting animate flag
   mainWindow.setBounds({
     x,
     y: 10,
     width,
     height,
-  }, true); // true enables animation
+  }, true);
 });
 
 // Media control handlers
@@ -89,6 +115,28 @@ ipcMain.handle('media-play-pause', async () => {
     console.log('⏯️  Play/Pause toggled');
   } catch (error) {
     console.error('Error toggling play/pause:', error);
+  }
+});
+
+ipcMain.handle('media-pause', async () => {
+  if (!currentPlayer) return { ok: false };
+  try {
+    await currentPlayer.Pause();
+    return { ok: true };
+  } catch (error) {
+    console.error('Error pausing playback:', error);
+    return { ok: false };
+  }
+});
+
+ipcMain.handle('media-play', async () => {
+  if (!currentPlayer) return { ok: false };
+  try {
+    await currentPlayer.Play();
+    return { ok: true };
+  } catch (error) {
+    console.error('Error resuming playback:', error);
+    return { ok: false };
   }
 });
 
@@ -111,6 +159,90 @@ ipcMain.handle('media-previous', async () => {
     console.error('Error going to previous:', error);
   }
 });
+
+async function readVolume(propsInterface = currentPropsInterface) {
+  if (!propsInterface) return { volume: 0, muted: true };
+  try {
+    const result = await propsInterface.Get('org.mpris.MediaPlayer2.Player', 'Volume');
+    const volume = typeof result?.value === 'number' ? result.value : 0;
+    if (volume > 0.02) lastVolume = volume;
+    return { volume, muted: volume <= 0.02 };
+  } catch (error) {
+    console.error('Error reading playback volume:', error);
+    return { volume: 0, muted: true };
+  }
+}
+
+async function sendVolumeUpdate(propsInterface = currentPropsInterface) {
+  const volume = await readVolume(propsInterface);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('volume-update', volume);
+  }
+}
+
+ipcMain.handle('media-toggle-mute', async () => {
+  if (!currentPropsInterface) return { ok: false };
+  try {
+    const current = await readVolume(currentPropsInterface);
+    const nextVolume = current.muted ? (lastVolume > 0.02 ? lastVolume : 0.5) : 0;
+    await currentPropsInterface.Set(
+      'org.mpris.MediaPlayer2.Player',
+      'Volume',
+      new dbus.Variant('d', nextVolume)
+    );
+    if (nextVolume > 0.02) lastVolume = nextVolume;
+    console.log(nextVolume === 0 ? '🔇  Playback muted' : `🔊  Playback volume ${Math.round(nextVolume * 100)}%`);
+    return { ok: true, volume: nextVolume, muted: nextVolume === 0 };
+  } catch (error) {
+    console.error('Error toggling playback mute:', error);
+    return { ok: false };
+  }
+});
+
+ipcMain.handle('media-set-volume', async (_event, value) => {
+  if (!currentPropsInterface) return { ok: false };
+  try {
+    const nextVolume = Math.max(0, Math.min(1, Number(value)));
+    if (!Number.isFinite(nextVolume)) return { ok: false };
+    await currentPropsInterface.Set(
+      'org.mpris.MediaPlayer2.Player',
+      'Volume',
+      new dbus.Variant('d', nextVolume)
+    );
+    if (nextVolume > 0.02) lastVolume = nextVolume;
+    return { ok: true, volume: nextVolume, muted: nextVolume === 0 };
+  } catch (error) {
+    console.error('Error setting playback volume:', error);
+    return { ok: false };
+  }
+});
+
+let pausedByReminder = false;
+
+async function pauseMediaForReminder() {
+  if (!currentPlayer || !currentPropsInterface) return;
+  try {
+    const status = await currentPropsInterface.Get('org.mpris.MediaPlayer2.Player', 'PlaybackStatus');
+    if (status.value === 'Playing') {
+      await currentPlayer.Pause();
+      pausedByReminder = true;
+      console.log('⏸️  Playback paused for reminder');
+    }
+  } catch (error) {
+    console.error('Error pausing playback for reminder:', error);
+  }
+}
+
+async function resumeMediaAfterReminder() {
+  if (!pausedByReminder || !currentPlayer) return;
+  try {
+    await currentPlayer.Play();
+    pausedByReminder = false;
+    console.log('▶️  Playback resumed after reminder');
+  } catch (error) {
+    console.error('Error resuming playback after reminder:', error);
+  }
+}
 
 // Initialize D-Bus for Spotify/MPRIS
 async function initDBus() {
@@ -162,15 +294,20 @@ async function subscribeToPlayer(busName) {
 
     // Store for media controls
     currentPlayer = playerInterface;
+    currentPropsInterface = propsInterface;
 
     // Send initial metadata with a small delay to let properties load
-    setTimeout(() => updateMetadata(playerInterface, propsInterface), 100);
+    setTimeout(() => {
+      updateMetadata(playerInterface, propsInterface);
+      sendVolumeUpdate(propsInterface);
+    }, 100);
 
     // Listen for property changes
     propsInterface.on('PropertiesChanged', (iface, changedProps) => {
       if (iface === 'org.mpris.MediaPlayer2.Player') {
         console.log('Property changed:', Object.keys(changedProps));
         updateMetadata(playerInterface, propsInterface);
+        sendVolumeUpdate(propsInterface);
       }
     });
 
@@ -244,33 +381,195 @@ async function updateMetadata(playerInterface, propsInterface) {
   }
 }
 
-// Initialize notification monitoring
+function unwrapVariant(value) {
+  if (value && typeof value === 'object' && 'value' in value && 'signature' in value) {
+    return value.value;
+  }
+  return value;
+}
+
+function resolveNotificationIcon(appIcon, hints) {
+  try {
+    if (appIcon && appIcon.startsWith('/')) {
+      return fs.existsSync(appIcon) ? `file://${appIcon}` : null;
+    }
+
+    const imagePath = unwrapVariant(hints && hints['image-path']);
+    if (typeof imagePath === 'string' && imagePath.startsWith('/') && fs.existsSync(imagePath)) {
+      return `file://${imagePath}`;
+    }
+
+    const iconNames = [];
+    if (appIcon && !appIcon.includes('/')) iconNames.push(appIcon);
+
+    const desktopEntry = unwrapVariant(hints && hints['desktop-entry']);
+    if (typeof desktopEntry === 'string' && desktopEntry) {
+      const desktopFiles = [
+        path.join('/usr/share/applications', `${desktopEntry}.desktop`),
+        path.join(process.env.HOME || '', '.local/share/applications', `${desktopEntry}.desktop`),
+      ];
+      for (const desktopFile of desktopFiles) {
+        if (!fs.existsSync(desktopFile)) continue;
+        const content = fs.readFileSync(desktopFile, 'utf8');
+        const match = content.match(/^Icon=(.+)$/m);
+        if (match && match[1]) {
+          const iconValue = match[1].trim();
+          if (iconValue.startsWith('/')) {
+            if (fs.existsSync(iconValue)) return `file://${iconValue}`;
+          } else if (!iconNames.includes(iconValue)) {
+            iconNames.push(iconValue);
+          }
+        }
+        break;
+      }
+      if (!iconNames.includes(desktopEntry)) iconNames.push(desktopEntry);
+    }
+
+    if (!iconNames.length) return null;
+
+    const iconDirs = [
+      '/usr/share/pixmaps',
+      '/usr/share/icons/hicolor/48x48/apps',
+      '/usr/share/icons/hicolor/64x64/apps',
+      '/usr/share/icons/hicolor/128x128/apps',
+      '/usr/share/icons/hicolor/scalable/apps',
+      path.join(process.env.HOME || '', '.local/share/icons/hicolor/48x48/apps'),
+      path.join(process.env.HOME || '', '.local/share/icons/hicolor/64x64/apps'),
+      path.join(process.env.HOME || '', '.local/share/icons/hicolor/scalable/apps'),
+    ];
+    const extensions = ['.png', '.svg', '.xpm'];
+    for (const name of iconNames) {
+      for (const dir of iconDirs) {
+        for (const extension of extensions) {
+          const candidate = path.join(dir, `${name}${extension}`);
+          if (fs.existsSync(candidate)) return `file://${candidate}`;
+        }
+      }
+    }
+  } catch (error) {
+    console.error('Icon resolve error:', error.message);
+  }
+  return null;
+}
+
+function isSelfNotification(appName, hints) {
+  const senderPid = unwrapVariant(hints && hints['sender-pid']);
+  if (typeof senderPid === 'number' && senderPid === process.pid) return true;
+  const name = String(appName || '').toLowerCase();
+  if (!name) return false;
+  return name.includes('dynamic-island') || name === 'electron';
+}
+
+function handleNotificationMessage(message) {
+  try {
+    if (!message) return;
+    if (message.interface === 'org.freedesktop.Notifications') {
+      console.log('Monitor saw Notifications msg:', message.member, message.type);
+    }
+    if (message.type !== dbus.MessageType.METHOD_CALL) return;
+    if (message.interface !== 'org.freedesktop.Notifications' || message.member !== 'Notify') return;
+    if (!Array.isArray(message.body) || message.body.length < 5) return;
+
+    const [appName, replacesId, appIcon, summary, body, , hintsRaw] = message.body;
+    const hints = hintsRaw && typeof hintsRaw === 'object' ? hintsRaw : {};
+    if (isSelfNotification(appName, hints)) return;
+
+    let title = String(summary || '').trim();
+    let text = String(body || '').trim();
+    if (!title && !text) return;
+
+    // Clean WhatsApp Web/Chrome notification bodies like "web.whatsapp.com\n\nActual message"
+    const cleanedLines = text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !/^https?:\/\/\S+$/i.test(l) && !/^(web\.)?whatsapp\.com$/i.test(l));
+    if (cleanedLines.length > 0) {
+      text = cleanedLines.join(' ');
+    }
+
+    // If title is just the site origin, swap in body
+    if (/^(web\.)?whatsapp\.com$/i.test(title) && text) {
+      title = text;
+      text = '';
+    }
+
+    const payload = {
+      title: title || text,
+      body: title && text && title !== text ? text : '',
+      appName: String(appName || '').trim() || undefined,
+      appIcon: resolveNotificationIcon(String(appIcon || ''), hints),
+      id: typeof replacesId === 'number' && replacesId > 0 ? replacesId : Date.now(),
+    };
+
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      console.log(`Notification toast: ${payload.title}${payload.body ? ` — ${payload.body}` : ''}${payload.appName ? ` (${payload.appName})` : ''}`);
+      mainWindow.webContents.send('notification', payload);
+    }
+  } catch (error) {
+    console.error('Notification message error:', error.message);
+  }
+}
+
+// Passive D-Bus monitor for OS notifications (does not replace the daemon)
+// Uses a dedicated connection so MPRIS proxy traffic stays isolated.
 async function initNotifications() {
   try {
-    const obj = await sessionBus.getProxyObject(
-      'org.freedesktop.Notifications',
-      '/org/freedesktop/Notifications'
-    );
-    const notifications = obj.getInterface('org.freedesktop.Notifications');
+    const monitorBus = dbus.sessionBus();
 
-    // We'll intercept notifications by monitoring the D-Bus
-    // Note: This is a simplified version; full implementation would require replacing the notification daemon
-    console.log('Notification monitoring initialized');
+    const monitor = new dbus.Message({
+      destination: 'org.freedesktop.DBus',
+      path: '/org/freedesktop/DBus',
+      interface: 'org.freedesktop.DBus.Monitoring',
+      member: 'BecomeMonitor',
+      signature: 'asu',
+      body: [
+        ["type='method_call',interface='org.freedesktop.Notifications',member='Notify'"],
+        0,
+      ],
+    });
+
+    await monitorBus.call(monitor);
+    // In monitor mode: clear name so bus doesn't drop other-destination messages,
+    // and no-op send so bus doesn't reply to monitored method calls (which kills connection).
+    monitorBus.name = null;
+    monitorBus.send = () => {};
+    monitorBus.call = () => Promise.reject(new Error('Monitor bus is read-only'));
+    monitorBus.on('message', handleNotificationMessage);
+    monitorBus.on('error', (err) => console.error('Monitor bus error:', err.message));
+    monitorBus._connection.on('error', (err) => console.error('Monitor connection error:', err.message));
+    monitorBus._connection.on('end', () => console.error('Monitor connection ended'));
+    notificationMonitorBus = monitorBus;
+    console.log('OS notification monitor active');
   } catch (error) {
-    console.error('Notification init error:', error);
+    console.error('Notification monitor error:', error.message);
   }
 }
 
 app.whenReady().then(() => {
+  reminderSystem = registerReminderIpc({
+    getMainWindow: () => mainWindow,
+    userDataPath: app.getPath('userData'),
+    onBeforeFire: pauseMediaForReminder,
+    onResolved: () => resumeMediaAfterReminder(),
+  });
   createWindow();
-  initDBus();
-  initNotifications();
+  reminderSystem.start();
+  initDBus().finally(() => {
+    initNotifications();
+  });
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       createWindow();
     }
   });
+});
+
+app.on('before-quit', () => {
+  if (reminderSystem) {
+    reminderSystem.stop();
+    reminderSystem = null;
+  }
 });
 
 app.on('window-all-closed', () => {

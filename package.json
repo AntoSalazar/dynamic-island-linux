@@ -7,7 +7,8 @@
   "scripts": {
     "dev": "vite & electron . --dev",
     "build": "tsc && vite build",
-    "start": "npm run build && electron ."
+    "start": "npm run build && electron .",
+    "test": "node --test tests/*.test.cjs"
   },
   "keywords": [
     "dynamic-island",
@@ -19,6 +20,7 @@
   "author": "",
   "license": "MIT",
   "dependencies": {
+    "chrono-node": "^2.10.3",
     "dbus-next": "^0.10.2",
     "framer-motion": "^12.23.25",
     "lucide-react": "^0.556.0",

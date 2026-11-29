@@ -9,17 +9,25 @@ interface MusicViewProps {
   track: TrackInfo;
   position: number;
   isVisible: boolean;
+  isMuted: boolean;
+  volume: number;
   onPlayPause: () => void;
   onPrevious: () => void;
   onNext: () => void;
+  onToggleMute: () => void;
+  onVolumeChange: (volume: number) => void;
 }
 
 const MusicViewComponent = ({
   track,
   position,
+  isMuted,
+  volume,
   onPlayPause,
   onPrevious,
   onNext,
+  onToggleMute,
+  onVolumeChange,
 }: MusicViewProps) => {
   return (
     <motion.div
@@ -59,9 +67,13 @@ const MusicViewComponent = ({
         {/* Bottom Row: Controls */}
         <Controls
           isPlaying={track.playing}
+          isMuted={isMuted}
+          volume={volume}
           onPlayPause={onPlayPause}
           onPrevious={onPrevious}
           onNext={onNext}
+          onToggleMute={onToggleMute}
+          onVolumeChange={onVolumeChange}
         />
       </div>
     </motion.div>
